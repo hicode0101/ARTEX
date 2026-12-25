@@ -476,6 +476,70 @@ flowchart LR
 | 人在环路与触发器 | `agent/mainagent.go`、`server/scheduler.go`、`server/conversations.go` | 功能模块说明 §3.6、§11 |
 | 权限/一致性不变量清单 | — | 核心工作原理 §18 |
 
+### 7.1 核心链路代码入口：goals 拆目标 → planner 生成意图 → worker 领取执行 → 事件闭环
+
+| 环节 | 代码文件 | 入口函数/方法 | 说明 |
+| --- | --- | --- | --- |
+| 任务创建（HTTP 入口） | `server/server.go:1462` | `(*Server).createTask` | 解析任务参数、范围、LLM 链后调用 `launchTask` |
+| 任务创建与持久化 | `server/manager.go:891`、`db/tasks.go:163` | `(*Manager).CreateTaskWithOptions`、`(*DB).CreateTaskWithOptions` | 同一事务写 `tasks`、`explorations`，并播种 `origin fact` 根节点 |
+| 启动任务与引擎前序 | `server/goals.go:28` | `(*Server).launchTask` | 播种根资产 → 可选种子意图 → 并发准入 |
+| 异步目标拆解编排 | `server/goals.go:42`、`server/goals.go:371` | `(*Server).startTaskEngine`、`(*Server).createGoals` | 发「第 0 轮目标拆解」活动 → 调用 goals Agent → goal 落库后才 `engine.Run` |
+| goals Agent 执行 | `agent/goals.go:110` | `DecomposeGoalsWithProvider` | 一次性 `agentcore` 会话，绑定 `set_goals` / `set_constraints` / `add_task_scope` |
+| goals 写图工具 | `agent/tools.go:1474`、`agent/tools.go:1567`、`agent/tools_insert.go:431` | `(*ToolSet).setGoals`、`setConstraints`、`addTaskScope` | 写 `goal` 节点、操作约束、任务范围 |
+| 探索图节点/边写入 | `db/exploration.go:197`、`:220`、`:228`、`:250`、`:259` | `(*ExplorationStore).AddNode`、`AddIntent`、`AddGoal`、`Anchor`、`Link` | 探索图统一落库层 |
+| 引擎启动（1 planner + N worker） | `server/engine.go:748` | `(*Engine).Run` | 起 `plannerLoop` + `workers` 个 `workerLoop` + deadline 协调器 |
+| planner 规划循环 | `server/engine.go:800` | `(*Engine).plannerLoop`（内部 `runRound`） | 等 `t.notify` 或心跳 → 800ms debounce → 调 `planner.Plan` |
+| planner 生成意图 | `agent/planner.go:355` | `(*Planner).Plan` | 读态势、判目标、通过 `add_intent` / `prove_goal` 产出 |
+| planner 专属工具集 | `agent/tools.go:2033` | `(*ToolSet).PlannerTools` | `add_intent`、`prove_goal`、`goal_met`、`add_hint`、`kill_work`、`steer_work` 等 |
+| 单条意图构造与落库 | `agent/tools.go:1091`、`agent/tools.go:1032` | `(*ToolSet).addIntent`、`addOneIntent` | 校验锚点/资产拦截 → `AddIntent` → 补 `derived_from` 血缘 |
+| 目标证明 | `agent/tools.go:1157`、`agent/tools.go:1205` | `(*ToolSet).proveGoal`、`goalMet` | 将 `goal` 节点置为 `achieved` |
+| 意图队列与抢占 | `db/exploration.go:1136`、`db/exploration.go:1173` | `(*ExplorationStore).Frontier`、`ClaimIntent` | 条件 UPDATE 抢占，`open → running` 单胜者 |
+| worker 领取意图 | `server/engine.go:1237`、`server/engine.go:965` | `(*Engine).claimNext`、`runWorkerStep` | 从 frontier 逐条 `ClaimIntent`，成功即 `runIntent` |
+| worker 循环 | `server/engine.go:916` | `(*Engine).workerLoop` | N 个并发协程；无意图时等 800ms 重试 |
+| worker 执行单条意图 | `server/engine.go:982`、`agent/worker.go:349`、`:361` | `(*Engine).runIntent`、`(*Worker).Execute` / `ExecuteWithMessage`、`(*Worker).execute` | 取意图、绑资产、跑工具、写回双图 |
+| worker 工具集与写回工具 | `agent/tools_insert.go:644`、`agent/tools.go:1353`、`:1219`、`agent/tools_insert.go:122` | `(*ToolSet).WorkerTools`、`recordFact`、`addFinding`、`insertAssets` | worker 没有 `add_intent`，只执行与提交原始信息 |
+| 意图状态落库 | `server/engine.go:1135-1155` | `runIntent` 尾部 + `transitionIntentState` | 按取消原因/结果写 `done` / `blocked` / `exhausted` |
+| 事件唤醒（闭环入口） | `server/manager.go:1751`、`:1762`、`:1773`、`:1786` | `(*Task).Notify`、`NotifyDone`、`NotifyFinding`、`NotifyGoal` | 写回即触发 notify，并把事件塞进待处理触发器 |
+| worker 写回后唤醒 planner | `server/engine.go:1155` | `t.NotifyDone(intent.ID)` | 意图结束即唤醒；报漏洞走 `ToolSet.notifyFinding` 回调实时唤醒 |
+| 触发器消费与提示渲染 | `server/engine.go:877`、`agent/planner.go:173` | `(*Task).drainTriggers`、`renderTriggers` | 把 `done / finding / goal` 等变动拼进 planner 本轮输入 |
+| 跨唤醒共享 todolist | `agent/planner.go:108`、`:129`、`:432` | `(*Planner).todoFor`、`renderPlannerTodos` | 按任务保留 `TodoStore`，跨轮注入 |
+| 超时收尾与终局规划 | `server/engine_timeout.go:131`、`:184`、`:232` | `(*Engine).startDeadlineCoordinator`、`settleTask`、`runFinalPlannerRound` | 停派 → 排空 → 终局 planner → `done` / `timeout` |
+
+### 7.2 双图落库代码入口：全局资产图 + 每任务探索图
+
+**资产图（全局共享，`assets` 等表）**
+
+| 环节 | 代码文件 | 入口函数/方法 | 说明 |
+| --- | --- | --- | --- |
+| 表与去重锚点 | `db/schema.sql:40`、`:83-91`、`:115` | 建表与部分唯一索引 `uq_av2_*` | `assets` 按类型共用表；`company_scope` 存公司范围 |
+| Agent 资产写入工具 | `agent/tools_insert.go:122` | `(*ToolSet).insertAssets` | 只收原始信息，按类型分发 |
+| 资产 Upsert 落库 | `db/assets.go:255`、`:338`、`:453`、`:568`、`:683`、`:820`、`:963` | `UpsertRootDomain`、`UpsertIP`、`UpsertSubdomain`、`UpsertApp`、`UpsertHTTPService`、`UpsertOtherService`、`UpsertEndpoint` | 去重 key、父子关系由程序计算 |
+| 端口/绑定域名补全 | `db/assets.go:405`、`:426` | `AppendIPPort`、`AppendIPBoundDomain` | IP 资产细节补全 |
+| 关联任务资产 | `db/tasks.go:254`、`db/assets.go:939` | `insertTaskCompanies`、`linkHostAssets` | 写 `task_asset_links`，维护 `assets.task_ids` |
+| 公司归属与范围规则 | `db/companies.go:100`、`:331`、`:485`、`:718`；`db/company_scope.go:91` | `UpsertCompany`、`AddScopeInputs`、`RecomputeAttribution`、`ResolveCompanyWithICP`、`ParseScopeInput` | 按 domain/ip/cidr/icp/keyword 规则计算归属 |
+| 任务范围（授权边界） | `db/task_scope.go:108`、`:146`、`:235` | `AddAutoScope`、`AddAgentScope`、`ListTaskScope` | `task_scope` 表，7 种 kind |
+| 范围与资产查询工具 | `agent/tools_insert.go:377`、`:431`、`:487`、`:530` | `addCompanyScope`、`addTaskScope`、`listUntestedAssets`、`listAssets` | planner/main/goals 使用 |
+| 覆盖度计算 | `db/task_scope.go:328`、`:423` | `TaskCoverage`、`BuildCoverageGraph` | 分母为 `task_scope`，分子来自 `exploration_anchors` |
+
+**探索图（每任务独立，`explorations` / `exploration_*` 表）**
+
+| 环节 | 代码文件 | 入口函数/方法 | 说明 |
+| --- | --- | --- | --- |
+| 探索记录与根节点 | `db/tasks.go:163-195`、`db/exploration.go:178` | `(*DB).CreateTaskWithOptions`、`(*DB).CreateExploration` | 写 `explorations` 与 `origin fact` |
+| 表结构 | `db/schema.sql:153`、`:170`、`:248`、`:276` | `explorations`、`exploration_nodes`、`exploration_edges`、`exploration_anchors` | 节点、边、锚点 |
+| 节点/边/锚点写入 | `db/exploration.go:197`、`:250`、`:259` | `AddNode`、`Anchor`、`Link` | 所有图写入的归口 |
+| 意图节点 | `db/exploration.go:220`；`agent/tools.go:1091` | `AddIntent`；`addIntent` / `addOneIntent` | `spawns` / `derived_from` 血缘在工具层建立 |
+| goal 节点 | `db/exploration.go:228`；`agent/tools.go:1474` | `AddGoal`；`setGoals` | goals Agent 与主 Agent 共用 |
+| fact / finding / hint | `agent/tools.go:1353`、`:1219`、`:1616` | `recordFact`、`addFinding`、`addHint` | 写节点并记录来源 |
+| 节点与意图状态机 | `db/exploration.go:268`、`:351`、`:363`、`:1173` | `SetNodeState`、`SetIntentState`、`CompareAndSetIntentState`、`ClaimIntent` | `open/running/done/...` 状态转换 |
+| 队列与活跃判断 | `db/exploration.go:1136`、`:1155`、`:1165` | `Frontier`、`HasActiveIntent`、`HasOpenGoal` | planner/worker 调度依据 |
+| 冷节点摘要 | `db/digest.go:109`、`:122`、`:201` | `ActiveDigests`、`AddDigest`、`SupersedeDigests` | `digest` 节点 + `covers` 边 |
+| 血缘与反查 | `db/exploration.go:1032`、`:1006`、`:1892` | `FindingLineage`、`FactsYielded`、`AssetRefs` | 漏洞溯源 / 按资产反查 |
+| 图 → 上下文读工具 | `agent/tools.go:341`、`:354`、`:992`、`:901`、`:939` | `graphOverview` / `graphOverviewData`、`nodeDetail`、`listFindings`、`listFacts` | planner/worker 读态势 |
+| 跨任务只读继承 | `db/exploration_sources.go:87`、`:161`、`:210` | `ListByKindWithSources`、`GetNodeWithSources`、`ActivityTraceWithSources` | 直接来源任务合并读取，不递归 |
+
+> 双图通过 `exploration_anchors(node_id, asset_id)` 关联：意图/事实/漏洞节点写入时由 `Anchor` 或工具 `asset_ids` 挂到资产，`TaskCoverage` 与 `BuildCoverageGraph` 据此计算"范围内资产是否被测过"。
+
 ---
 
 ## 8. 总结与讲解速记
